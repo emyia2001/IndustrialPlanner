@@ -88,16 +88,28 @@
     <!-- 右栏：规划结果 -->
     <aside class="panel panel-result">
       <h2>规划结果</h2>
-      <div class="result-actions">
-        <button type="button" id="blueprint-button" disabled>生成可放置蓝图</button>
-        <span class="hint" id="blueprint-hint">需先求解出方案</span>
-      </div>
       <div id="result-content" class="result-content">
         <p class="hint">AI 求解后，设备清单与瓶颈分析会显示在这里。</p>
       </div>
+
+      <!-- 蓝图预览：求解成功后自动出现 -->
+      <section class="blueprint-section" id="blueprint-section" hidden>
+        <div class="blueprint-head">
+          <h3>产线布局</h3>
+          <span class="blueprint-status" id="blueprint-status"></span>
+        </div>
+        <div class="blueprint-frame-wrap" id="blueprint-frame-wrap"></div>
+        <div class="blueprint-foot">
+          <button type="button" id="blueprint-toggle">暂停仿真</button>
+          <button type="button" id="blueprint-expand">放大</button>
+          <button type="button" id="blueprint-regenerate">重新排布</button>
+          <span class="hint" id="blueprint-hint"></span>
+        </div>
+      </section>
     </aside>
   </main>
 
-  <script type="module" src="./app.js"></script>
+  <!-- 脚本带版本查询串：开发期改动频繁，避免浏览器用缓存的旧模块。 -->
+  <script type="module" src="./app.js?v=7"></script>
 </body>
 </html>

@@ -46,6 +46,8 @@ const state = {
   history: [],
   busy: false,
   lastReport: null,
+  /** 已出图的方案签名，避免同一方案重复排布。 */
+  blueprintSignature: null,
 };
 
 // ── 最简单的本地持久化：只存用户设置，不存对话 ──
@@ -96,10 +98,36 @@ const el = {
   chatText: document.getElementById("chat-text"),
   sendButton: document.getElementById("send-button"),
   resultContent: document.getElementById("result-content"),
-  blueprintButton: document.getElementById("blueprint-button"),
+  blueprintSection: document.getElementById("blueprint-section"),
+  blueprintStatus: document.getElementById("blueprint-status"),
+  blueprintFrameWrap: document.getElementById("blueprint-frame-wrap"),
   blueprintHint: document.getElementById("blueprint-hint"),
+  blueprintToggle: document.getElementById("blueprint-toggle"),
+  blueprintExpand: document.getElementById("blueprint-expand"),
+  blueprintRegenerate: document.getElementById("blueprint-regenerate"),
   headerStatus: document.getElementById("header-status"),
 };
+
+/**
+ * 上游 embed 查看器地址。
+ *
+ * 由服务端下发（GET /api/progress 的 viewerBase），本地开发可用
+ * PLANNER_VIEWER_BASE 环境变量指向自己的 vite。前端不放死地址。
+ */
+let plannerViewerBase = "https://endfield.amiyabot.com/";
+const EMBED_CHANNEL = "industrial-planner:blueprint";
+
+/** 查看器地址是否已从服务端拿到；未就绪时自动出图会先等待。 */
+let viewerBaseReady = false;
+let viewerBaseReadyResolver = null;
+const viewerBaseGate = new Promise((resolveGate) => { viewerBaseReadyResolver = resolveGate; });
+
+function markViewerBaseReady() {
+  if (viewerBaseReady) return;
+  viewerBaseReady = true;
+  viewerBaseReadyResolver?.();
+}
+
 
 // ── 初始化 ──
 
@@ -158,8 +186,24 @@ function init() {
     }
   });
 
-  el.blueprintButton.addEventListener("click", () => {
-    void generateBlueprint();
+  el.blueprintToggle.addEventListener("click", () => {
+    sendViewerAction(viewer.running ? "pause" : "start");
+  });
+  el.blueprintRegenerate.addEventListener("click", () => {
+    // 清掉签名才能强制重排。
+    state.blueprintSignature = null;
+    void autoRenderBlueprint();
+  });
+  el.blueprintExpand.addEventListener("click", () => {
+    const expanded = el.blueprintSection.classList.toggle("expanded");
+    el.blueprintExpand.textContent = expanded ? "还原" : "放大";
+  });
+  // Esc 退出放大；遮罩本身不拦截点击，避免误触关闭后找不到恢复入口。
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!el.blueprintSection.classList.contains("expanded")) return;
+    el.blueprintSection.classList.remove("expanded");
+    el.blueprintExpand.textContent = "放大";
   });
 
   const saved = loadSettings();
@@ -184,7 +228,6 @@ function init() {
 
   void refreshProgress();
 }
-
 // ── 进度刷新 ──
 
 async function refreshProgress() {
@@ -211,9 +254,15 @@ async function refreshProgress() {
     el.headerStatus.textContent = "就绪";
 
     if (payload.suggestions !== undefined) renderSuggestions(payload.suggestions);
+    if (typeof payload.viewerBase === "string" && payload.viewerBase.length > 0) {
+      plannerViewerBase = payload.viewerBase;
+    }
+    markViewerBaseReady();
     saveSettings();
   } catch (error) {
     el.headerStatus.textContent = `加载失败：${error.message}`;
+    // 失败也放行，避免自动出图一直等一个不会到来的地址。
+    markViewerBaseReady();
   }
 }
 
@@ -271,12 +320,18 @@ async function sendMessage() {
     state.history = Array.isArray(payload.transcript) ? payload.transcript : state.history;
     if (payload.draft !== undefined) state.draft = payload.draft;
 
+    let rendered = false;
     for (const event of payload.events ?? []) {
-      if (event.type === "report") renderReport(event.report);
+      if (event.type === "report") {
+        renderReport(event.report);
+        rendered = true;
+      }
     }
     if (Array.isArray(payload.toolCalls) && payload.toolCalls.length > 0) {
       appendToolTrace(payload.toolCalls);
     }
+    // 求解成功后自动排布并展示产线，不需要用户再点任何按钮。
+    if (rendered) void autoRenderBlueprint();
   } catch (error) {
     pending.remove();
     appendMessage("system", `请求失败：${error.message}`);
@@ -308,9 +363,6 @@ function appendToolTrace(toolCalls) {
 
 function renderReport(report) {
   state.lastReport = report;
-  // 求解成功才允许生成蓝图；失败时生成没有意义。
-  el.blueprintButton.disabled = !report.ok;
-  el.blueprintHint.textContent = report.ok ? "把方案排成可导入的游戏蓝图" : "方案未通过验收，无法生成蓝图";
   const sections = [];
 
   sections.push(`
@@ -380,20 +432,149 @@ function renderReport(report) {
   el.resultContent.innerHTML = sections.join("");
 }
 
-// ── 蓝图生成 ──
+// ── 蓝图：求解成功后自动出图 ──
 
-async function generateBlueprint() {
-  if (state.lastReport === null || state.busy) return;
-  const targetItemIds = state.draft.targets;
-  if (targetItemIds.length === 0) {
-    el.blueprintHint.textContent = "还没有规划目标";
+/** 当前查看器 iframe 与它的连接状态。 */
+const viewer = {
+  frame: null,
+  ready: false,
+  running: false,
+  origin: null,
+  messageHandler: null,
+};
+
+function createBlueprintViewer(blueprintUrl) {
+  // 蓝图地址必须是绝对 URL，embed 页要跨源读取。
+  const absolute = new URL(blueprintUrl, location.href).href;
+
+  // 上游只接受 HTTPS 或「双向 loopback HTTP」；不满足时提前说清原因，
+  // 避免用户对着空白框猜。
+  const viewerOrigin = new URL(plannerViewerBase);
+  const isLoopback = (hostname) => ["localhost", "127.0.0.1", "[::1]", "::1"].includes(hostname);
+  const bothLoopback = viewerOrigin.protocol === "http:" && isLoopback(viewerOrigin.hostname)
+    && absolute.startsWith("http://") && isLoopback(new URL(absolute).hostname);
+  const httpsPair = viewerOrigin.protocol === "https:" && absolute.startsWith("https://");
+  if (!bothLoopback && !httpsPair) {
+    el.blueprintHint.textContent =
+      `预览需要 HTTPS 或双向 loopback。查看器=${plannerViewerBase} 蓝图=${new URL(absolute).origin}。`
+      + ` 可在 IndustrialPlanner 中导入：${absolute}`;
+    el.blueprintStatus.textContent = "无法预览";
+    console.warn("[blueprint] 预览被拒绝", { plannerViewerBase, absolute, bothLoopback, httpsPair });
     return;
   }
 
-  el.blueprintButton.disabled = true;
-  el.blueprintHint.textContent = "正在摆位布线，可能需要一两分钟…";
+  const src = new URL(plannerViewerBase);
+  src.searchParams.set("embed", "blueprint");
+  src.searchParams.set("blueprintUrl", absolute);
+  src.searchParams.set("showBase", "0");
+  src.searchParams.set("view", "blueprint");
+  // 先停在暂停状态，让用户看清布局；按「运行仿真」才开跑。
+  src.searchParams.set("autoplay", "0");
+  src.searchParams.set("animations", "0");
+
+  teardownViewer();
+
+  const frame = document.createElement("iframe");
+  frame.className = "blueprint-frame";
+  frame.title = "产线布局预览";
+  frame.src = src.href;
+  el.blueprintFrameWrap.replaceChildren(frame);
+
+  viewer.frame = frame;
+  viewer.origin = src.origin;
+  viewer.ready = false;
+  viewer.running = false;
+
+  // 只接受来自本 iframe 且符合官方通道协议的消息。
+  viewer.messageHandler = (event) => {
+    if (viewer.frame === null || event.source !== viewer.frame.contentWindow) return;
+    if (viewer.origin !== null && event.origin !== viewer.origin) return;
+    if (event.origin === "null" || !event.origin) return;
+    const message = event.data;
+    if (message?.channel !== EMBED_CHANNEL || message.version !== 1) return;
+
+    if (message.state) {
+      viewer.ready = message.state.ready === true;
+      viewer.running = message.state.runningState === "start";
+      el.blueprintToggle.textContent = viewer.running ? "暂停仿真" : "运行仿真";
+      el.blueprintToggle.disabled = !viewer.ready;
+    }
+    if (message.type === "error") {
+      el.blueprintHint.textContent = `查看器：${message.error?.message ?? "加载失败"}`;
+    }
+  };
+  window.addEventListener("message", viewer.messageHandler);
+
+  // 就绪连接：官方协议要求先发 connect，之后才会持续回传 state。
+  const handshake = () => {
+    frame.contentWindow?.postMessage(
+      { channel: EMBED_CHANNEL, version: 1, type: "connect" },
+      src.origin,
+    );
+  };
+  frame.addEventListener("load", handshake);
+  // 跨域 iframe 的 load 可能早于 embed 侧监听就绪，补一次重试。
+  setTimeout(handshake, 1200);
+}
+
+/** 只发送官方协议里的命令（不含 connect）。 */
+function sendViewerAction(command, extra = {}) {
+  if (viewer.frame === null || viewer.origin === null) return;
+  viewer.frame.contentWindow?.postMessage(
+    {
+      channel: EMBED_CHANNEL,
+      version: 1,
+      type: "command",
+      requestId: String(Date.now()),
+      command,
+      ...extra,
+    },
+    viewer.origin,
+  );
+}
+
+function teardownViewer() {
+  if (viewer.messageHandler !== null) {
+    window.removeEventListener("message", viewer.messageHandler);
+    viewer.messageHandler = null;
+  }
+  viewer.frame = null;
+  viewer.ready = false;
+  viewer.running = false;
+  el.blueprintFrameWrap.replaceChildren();
+}
+
+/** 求解成功后自动触发的出图流程。 */
+async function autoRenderBlueprint() {
+  if (state.lastReport === null || !state.lastReport.ok) return;
+  if (state.draft.targets.length === 0) return;
+
+  // 查看器地址由 /api/progress 下发；还没拿到时先等它，
+  // 否则会用线上默认值去预览本地蓝图，被上游 embed 拒绝。
+  if (!viewerBaseReady) {
+    // 最多等 5 秒，超时也继续（createBlueprintViewer 会给出明确提示）。
+    await Promise.race([
+      viewerBaseGate,
+      new Promise((resolveTimeout) => setTimeout(resolveTimeout, 5000)),
+    ]);
+  }
+
+  const signature = JSON.stringify({
+    targets: state.draft.targets,
+    supplies: state.draft.supplies,
+    recipeChoices: state.draft.recipeChoices,
+  });
+  // 同一份方案已经出过图就不再重复计算。
+  if (state.blueprintSignature === signature && viewer.frame !== null) return;
+  state.blueprintSignature = signature;
+
+  el.blueprintSection.hidden = false;
+  el.blueprintHint.textContent = "";
+  el.blueprintStatus.textContent = "正在排布…";
+  el.blueprintToggle.disabled = true;
+
   try {
-    const response = await fetch("/api/blueprint", {
+    const response = await fetch("/api/blueprint/job", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -407,22 +588,41 @@ async function generateBlueprint() {
       }),
     });
     const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error ?? "生成失败");
+    if (!response.ok) throw new Error(payload.error ?? "排队失败");
 
-    if (payload.ok) {
-      const summary = payload.blueprintSummary;
-      el.blueprintHint.textContent =
-        `已生成：${summary?.entityCount ?? "?"} 个实体，尝试 ${payload.attempts} 次，用时 ${(payload.elapsedMs / 1000).toFixed(1)} 秒`;
-      appendMessage("system", `蓝图已生成，文件位于：${payload.artifactPath}`);
-    } else {
-      el.blueprintHint.textContent = payload.message ?? "未能生成蓝图";
-      appendMessage("system", payload.message ?? "未能生成蓝图");
-    }
+    await pollBlueprintJob(payload.jobId);
   } catch (error) {
-    el.blueprintHint.textContent = `生成失败：${error.message}`;
-  } finally {
-    el.blueprintButton.disabled = !(state.lastReport?.ok === true);
+    el.blueprintStatus.textContent = "排布失败";
+    el.blueprintHint.textContent = error.message;
   }
+}
+
+async function pollBlueprintJob(jobId) {
+  // 小目标通常 1 秒内完成，复杂产线可能数分钟；这里按 1.5 秒轮询。
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    const response = await fetch(`/api/blueprint/job/${encodeURIComponent(jobId)}`);
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error ?? "查询失败");
+
+    if (payload.status === "pending") {
+      el.blueprintStatus.textContent = "排队中…";
+    } else if (payload.status === "running") {
+      el.blueprintStatus.textContent = "正在摆位布线…";
+    } else if (payload.status === "done" && payload.blueprintUrl) {
+      el.blueprintStatus.textContent =
+        `${payload.blueprintSummary?.entityCount ?? "?"} 个实体 · ${(payload.elapsedMs / 1000).toFixed(1)} 秒`;
+      createBlueprintViewer(payload.blueprintUrl);
+      el.blueprintHint.textContent = "";
+      return;
+    } else if (payload.status === "failed") {
+      el.blueprintStatus.textContent = "未能排布";
+      el.blueprintHint.textContent = payload.message ?? "可在 AI 对话中放宽面积或调整目标。";
+      return;
+    }
+    await new Promise((resolveTick) => setTimeout(resolveTick, 1500));
+  }
+  el.blueprintStatus.textContent = "超时";
+  el.blueprintHint.textContent = "生成时间过长，可稍后在对话中重试。";
 }
 
 function escapeHtml(value) {

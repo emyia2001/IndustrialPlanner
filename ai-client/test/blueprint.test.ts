@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 import { createRegistryContract } from "@/registry";
 import { BLUEPRINT_SCHEMA_VERSION } from "@/domain/document/blueprint-document";
 import { normalizeBlueprintDocument } from "@/shared/blueprints/blueprint-document-codec";
-import { generateBlueprint } from "../src/core/blueprint";
+import {
+  blueprintFileUrl,
+  enqueueBlueprint,
+  findActiveJobBySignature,
+  generateBlueprint,
+  getBlueprintJob,
+  jobSignature,
+} from "../src/core/blueprint";
 import { createDefaultProgressProfile } from "../src/progress/model";
 
 /**
@@ -77,4 +84,45 @@ describe("蓝图生成", () => {
       ));
     expect(danglingLinks).toEqual([]);
   }, 300_000);
+});
+
+describe("蓝图异步队列", () => {
+  it("签名相同的任务会被复用而不是重复排队", async () => {
+    const request = {
+      planRequest: { targets: [{ itemId: "item_copper_nugget", perMinute: 10 }] },
+      profile: createDefaultProgressProfile(),
+      attempts: 1,
+    };
+    const signature = jobSignature(request);
+
+    const first = enqueueBlueprint(request);
+    // 刚入队时任务处于 pending/running，按签名应能找回同一个任务。
+    const found = findActiveJobBySignature(signature);
+    expect(found?.id).toBe(first.id);
+
+    // 等它跑完后，签名不再匹配活跃任务。
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const job = getBlueprintJob(first.id);
+      if (job !== null && (job.status === "done" || job.status === "failed")) break;
+      await new Promise((resolveTick) => setTimeout(resolveTick, 200));
+    }
+    const finished = getBlueprintJob(first.id);
+    expect(finished?.status === "done" || finished?.status === "failed").toBe(true);
+    expect(findActiveJobBySignature(signature)).toBeNull();
+  }, 300_000);
+
+  it("未知任务返回 null 而不是抛错", () => {
+    expect(getBlueprintJob("不存在的任务")).toBeNull();
+  });
+
+  it("产物路径能转成可访问的 URL", () => {
+    // 正常产物路径
+    const url = blueprintFileUrl(
+      `${process.cwd()}/.temp/eda/success/123-456-test/blueprint.json`,
+    );
+    expect(url).toBe("/artifacts/123-456-test/blueprint.json");
+
+    // 不在产物目录下的路径返回空串，避免暴露任意文件。
+    expect(blueprintFileUrl("/etc/passwd")).toBe("");
+  });
 });

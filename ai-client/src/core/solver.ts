@@ -11,6 +11,7 @@ import type { RegistryContract } from "@/domain/registry/registry-contract";
 import {
   buildProductionPlanningIndex,
   computeProductionPlan,
+  resolveProductionPlanningRecipeName,
   type ProductionPlanningIndex,
   type ProductionPlanningItemNode,
   type ProductionPlanningRecipeNode,
@@ -18,7 +19,7 @@ import {
   type ProductionPlanningSourceConfig,
 } from "@/app/shell/production-planning/production-planning-model";
 import { buildProductionPlanningLedgerRows } from "@/app/shell/production-planning/production-planning-ledger";
-import { resolveRegistryDisplayName } from "@/shared/i18n";
+import { lookupText, resolveRegistryDisplayName } from "@/shared/i18n";
 import { formatPlannerCycleIssue } from "@/shared/planner-cycle";
 import type { RegistryLookup } from "./catalog";
 
@@ -213,7 +214,10 @@ export function buildPlanReport(context: SolverContext, result: ProductionPlanni
   const recipeNameOf = (recipeId: string | null): string => {
     if (recipeId === null) return "";
     const recipe = context.registry.recipeDefinitions.find((entry) => entry.id === recipeId);
-    return recipe === undefined ? recipeId : resolveRegistryDisplayName(recipe, "zh-CN");
+    if (recipe === undefined) return recipeId;
+    // 只有 101/358 条配方有中文名 key，直接读取会退化成原始 ID。
+    // 上游的组合命名（设备名 · 产物名）在缺名时仍可读，因此优先用它。
+    return resolveProductionPlanningRecipeName(recipe, context.index, (key) => lookupText("zh-CN", key) ?? key);
   };
 
   const devices: DeviceSummary[] = result.recipeTotals.map((total) => {

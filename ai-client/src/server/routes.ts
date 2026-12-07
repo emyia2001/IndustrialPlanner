@@ -27,7 +27,13 @@ import {
   type PlanRequest,
 } from "../core/solver";
 import { createEmptyDraft, type PlanningDraft } from "../ai/tools";
-import { generateBlueprint } from "../core/blueprint";
+import {
+  blueprintFileUrl,
+  enqueueBlueprint,
+  findActiveJobBySignature,
+  getBlueprintJob,
+  jobSignature,
+} from "../core/blueprint";
 import { runAgentTurn, trimHistory } from "../ai/orchestrator";
 import { ProviderError, type ChatMessage, type ProviderConfig } from "../ai/provider";
 import { buildSuggestedPrompts } from "../ai/prompts";
@@ -109,6 +115,15 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   if (url.pathname === "/api/blueprint" && request.method === "POST") {
     return handleBlueprint(request, response);
   }
+  if (url.pathname === "/api/blueprint/job" && request.method === "POST") {
+    return handleEnqueueBlueprint(request, response);
+  }
+  if (url.pathname.startsWith("/api/blueprint/job/") && request.method === "GET") {
+    return handleBlueprintJob(url.pathname.slice("/api/blueprint/job/".length), response);
+  }
+  if (url.pathname.startsWith("/artifacts/")) {
+    return serveArtifact(url.pathname, response);
+  }
   if (url.pathname === "/api/chat" && request.method === "POST") {
     return handleChat(request, response);
   }
@@ -124,7 +139,30 @@ function handleGetProgress(response: ServerResponse): void {
   sendJson(response, 200, {
     profile: context.profile,
     summary: summarizeCatalog(context.registry, context.solver.index),
+    viewerBase: resolveViewerBase(),
   });
+}
+
+/**
+ * 蓝图查看器地址。
+ *
+ * 上游 embed 只允许「HTTPS」或「双向 loopback HTTP」两种蓝图地址
+ * （见 src/app/embed/blueprint-source.ts 的 resolveEmbedFileUrl）。
+ * 因此本地跑时查看器也必须落在 127.0.0.1，否则本地蓝图会被拒绝。
+ *
+ * 优先级：PLANNER_VIEWER_BASE 环境变量 > 检测到的本地规划器 > 上游官方站点。
+ */
+function resolveViewerBase(): string {
+  const fromEnv = process.env.PLANNER_VIEWER_BASE?.trim();
+  if (fromEnv !== undefined && fromEnv.length > 0) return fromEnv;
+  return LOCAL_PLANNER_VIEWER ?? "https://endfield.amiyabot.com/";
+}
+
+/** 由启动脚本探测到的本地 IndustrialPlanner 地址；未探测到则为 null。 */
+let LOCAL_PLANNER_VIEWER: string | null = null;
+
+export function setLocalPlannerViewer(base: string | null): void {
+  LOCAL_PLANNER_VIEWER = base;
 }
 
 async function handleSetProgress(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -134,6 +172,7 @@ async function handleSetProgress(request: IncomingMessage, response: ServerRespo
   sendJson(response, 200, {
     profile: context.profile,
     summary: summarizeCatalog(context.registry, context.solver.index),
+    viewerBase: resolveViewerBase(),
     suggestions: buildSuggestedPrompts({
       profile: context.profile,
       summary: summarizeCatalog(context.registry, context.solver.index),
@@ -187,48 +226,141 @@ async function handleSolve(request: IncomingMessage, response: ServerResponse): 
 }
 
 /**
- * 生成可放置蓝图。
+ * 同步生成蓝图：入队后等待完成再返回。
  *
- * EDA 摆位是重计算（几十秒到数分钟），因此只在玩家显式点击时触发，
- * 且服务端串行处理，避免同时跑多个求解把机器打满。
+ * 保留给脚本与命令行使用；界面一律走异步端点，否则生成期间无法继续对话。
  */
-let blueprintBusy = false;
-
 async function handleBlueprint(request: IncomingMessage, response: ServerResponse): Promise<void> {
-  if (blueprintBusy) {
-    sendJson(response, 409, { error: "已有一个蓝图正在生成，请等待它完成。" });
-    return;
-  }
   const body = await readJson(request);
   const context = resolveContext(normalizeProgressProfile(body.profile));
   const planRequest = readPlanRequest(body.request);
-  const attempts = typeof body.attempts === "number" ? body.attempts : undefined;
+  if (planRequest.targets.length === 0) {
+    throw new PlannerInputError("没有规划目标，无法生成蓝图。");
+  }
+  const blueprintRequest = {
+    planRequest,
+    profile: context.profile,
+    attempts: typeof body.attempts === "number" ? body.attempts : 20,
+  };
 
-  blueprintBusy = true;
+  const job = findActiveJobBySignature(jobSignature(blueprintRequest)) ?? enqueueBlueprint(blueprintRequest);
+  const finished = await waitForJob(job.id, 15 * 60 * 1000);
+  if (finished === null) {
+    sendJson(response, 504, { error: "蓝图生成超时。" });
+    return;
+  }
+  const result = finished.result;
+  sendJson(response, 200, {
+    ok: result?.ok ?? false,
+    message: result?.message ?? finished.error ?? "生成失败。",
+    artifactPath: result?.artifactPath ?? null,
+    blueprintUrl: result?.artifactPath ? blueprintFileUrl(resolve(result.artifactPath, "blueprint.json")) : null,
+    attempts: result?.attempts ?? 0,
+    successes: result?.successes ?? 0,
+    elapsedMs: result ? Math.round(result.elapsedMs) : 0,
+    blueprintSummary: result?.blueprint === null || result?.blueprint === undefined
+      ? null
+      : {
+          blueprintId: result.blueprint.blueprintId,
+          name: result.blueprint.name,
+          entityCount: result.blueprint.entityOrder.length,
+        },
+  });
+}
+
+/** 轮询等待任务结束；EDA 摆位没有进度回调，只能按状态推进。 */
+async function waitForJob(jobId: string, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const job = getBlueprintJob(jobId);
+    if (job === null) return null;
+    if (job.status === "done" || job.status === "failed") return job;
+    await new Promise((resolveTurn) => setTimeout(resolveTurn, 500));
+  }
+  return null;
+}
+
+/**
+ * 异步入队：立刻返回任务 ID，界面轮询进度。
+ *
+ * 同步版本会让浏览器等待几十秒到几分钟，期间连对话都发不出去；
+ * 自动出图必须走这条路径。
+ */
+async function handleEnqueueBlueprint(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  const body = await readJson(request);
+  const context = resolveContext(normalizeProgressProfile(body.profile));
+  const planRequest = readPlanRequest(body.request);
+  if (planRequest.targets.length === 0) {
+    throw new PlannerInputError("没有规划目标，无法生成蓝图。");
+  }
+
+  const blueprintRequest = {
+    planRequest,
+    profile: context.profile,
+    attempts: typeof body.attempts === "number" ? body.attempts : 20,
+  };
+
+  // 同一份规划已在排队或计算中时直接复用，避免用户反复点或前端重复触发。
+  const signature = jobSignature(blueprintRequest);
+  const existing = findActiveJobBySignature(signature);
+  const job = existing ?? enqueueBlueprint(blueprintRequest);
+
+  sendJson(response, 202, {
+    jobId: job.id,
+    status: job.status,
+    reused: existing !== null,
+  });
+}
+
+function handleBlueprintJob(jobId: string, response: ServerResponse): void {
+  const job = getBlueprintJob(jobId);
+  if (job === null) {
+    sendJson(response, 404, { error: "任务不存在或已过期。" });
+    return;
+  }
+  const result = job.result;
+  sendJson(response, 200, {
+    jobId: job.id,
+    status: job.status,
+    ok: result?.ok ?? false,
+    message: result?.message ?? job.error ?? (job.status === "pending" ? "排队中…" : "计算中…"),
+    artifactPath: result?.artifactPath ?? null,
+    // 界面用这个 URL 把蓝图喂给上游 embed 查看器。
+    blueprintUrl: result?.artifactPath ? blueprintFileUrl(resolve(result.artifactPath, "blueprint.json")) : null,
+    attempts: result?.attempts ?? 0,
+    successes: result?.successes ?? 0,
+    elapsedMs: result ? Math.round(result.elapsedMs) : 0,
+    blueprintSummary: result?.blueprint === null || result?.blueprint === undefined
+      ? null
+      : {
+          blueprintId: result.blueprint.blueprintId,
+          name: result.blueprint.name,
+          entityCount: result.blueprint.entityOrder.length,
+        },
+  });
+}
+
+/** 把 EDA 产物目录暴露为只读静态资源，供 embed 查看器跨源读取。 */
+async function serveArtifact(pathname: string, response: ServerResponse): Promise<void> {
+  const relative = decodeURIComponent(pathname.slice("/artifacts/".length));
+  const root = resolve(".temp/eda/success");
+  const target = resolve(root, relative);
+  if (!target.startsWith(root)) {
+    response.writeHead(403);
+    response.end("Forbidden");
+    return;
+  }
   try {
-    const result = await generateBlueprint({
-      planRequest,
-      profile: context.profile,
-      attempts,
+    const content = await readFile(target);
+    response.writeHead(200, {
+      "content-type": "application/json; charset=utf-8",
+      // 上游 embed 页与本站不同源，必须显式允许读取。
+      "access-control-allow-origin": "*",
     });
-    sendJson(response, 200, {
-      ok: result.ok,
-      message: result.message,
-      artifactPath: result.artifactPath,
-      attempts: result.attempts,
-      successes: result.successes,
-      elapsedMs: Math.round(result.elapsedMs),
-      // 蓝图体积可达数 MB，这里只回传摘要，完整文件从 artifactPath 取。
-      blueprintSummary: result.blueprint === null
-        ? null
-        : {
-            blueprintId: result.blueprint.blueprintId,
-            name: result.blueprint.name,
-            entityCount: result.blueprint.entityOrder.length,
-          },
-    });
-  } finally {
-    blueprintBusy = false;
+    response.end(content);
+  } catch {
+    response.writeHead(404, { "access-control-allow-origin": "*" });
+    response.end("not found");
   }
 }
 
@@ -321,7 +453,11 @@ async function serveStatic(pathname: string, response: ServerResponse): Promise<
   }
   try {
     const content = await readFile(target);
-    response.writeHead(200, { "content-type": contentType(target) });
+    response.writeHead(200, {
+      "content-type": contentType(target),
+      // 开发期前端改动频繁，禁止缓存以免加载到旧脚本。
+      "cache-control": "no-cache, no-store, must-revalidate",
+    });
     response.end(content);
   } catch {
     response.writeHead(404, { "content-type": "text/plain; charset=utf-8" });

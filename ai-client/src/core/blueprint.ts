@@ -182,3 +182,111 @@ export async function exportBlueprintTo(
   await writeFile(path, JSON.stringify(blueprint, null, 2), "utf8");
   return path;
 }
+
+// ── 异步任务：让界面在生成期间仍可对话 ──
+
+export type BlueprintJobStatus = "pending" | "running" | "done" | "failed";
+
+export interface BlueprintJob {
+  readonly id: string;
+  readonly createdAt: number;
+  readonly request: BlueprintRequest;
+  /** 由队列推进；只读视图对外暴露。 */
+  status: BlueprintJobStatus;
+  result: BlueprintResult | null;
+  error: string | null;
+}
+
+/**
+ * 单线程串行队列。
+ *
+ * EDA 摆位会吃满 CPU，并发跑只会互相拖慢，因此固定一次只算一个；
+ * 排队中的任务按先进先出处理，界面可以立刻拿到任务 ID 去轮询进度。
+ */
+const jobs = new Map<string, BlueprintJob>();
+const queue: string[] = [];
+let workerRunning = false;
+const MAX_RETAINED_JOBS = 20;
+
+export function enqueueBlueprint(blueprintRequest: BlueprintRequest): BlueprintJob {
+  const job: BlueprintJob = {
+    id: `bp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    status: "pending",
+    createdAt: Date.now(),
+    request: blueprintRequest,
+    result: null,
+    error: null,
+  };
+  jobs.set(job.id, job);
+  queue.push(job.id);
+  pruneJobs();
+  void drainQueue();
+  return job;
+}
+
+export function getBlueprintJob(id: string): BlueprintJob | null {
+  return jobs.get(id) ?? null;
+}
+
+/** 同一份规划不要重复排队：按「目标签名」去重，返回已有任务。 */
+export function findActiveJobBySignature(signature: string): BlueprintJob | null {
+  for (const job of jobs.values()) {
+    if (job.status !== "pending" && job.status !== "running") continue;
+    if (jobSignature(job.request) === signature) return job;
+  }
+  return null;
+}
+
+export function jobSignature(blueprintRequest: BlueprintRequest): string {
+  return JSON.stringify({
+    targets: blueprintRequest.planRequest.targets,
+    supplies: blueprintRequest.planRequest.supplies ?? [],
+    recipeChoices: blueprintRequest.planRequest.recipeChoices ?? {},
+    profile: blueprintRequest.profile,
+  });
+}
+
+async function drainQueue(): Promise<void> {
+  if (workerRunning) return;
+  workerRunning = true;
+  try {
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      const job = jobs.get(id);
+      if (job === undefined) continue;
+      job.status = "running";
+      try {
+        job.result = await generateBlueprint(job.request);
+        job.status = job.result.ok ? "done" : "failed";
+        if (!job.result.ok) job.error = job.result.message;
+      } catch (error) {
+        job.status = "failed";
+        job.error = error instanceof Error ? error.message : String(error);
+      }
+    }
+  } finally {
+    workerRunning = false;
+  }
+}
+
+/** 只保留最近若干任务，避免长时间运行后内存膨胀。 */
+function pruneJobs(): void {
+  if (jobs.size <= MAX_RETAINED_JOBS) return;
+  const finished = [...jobs.values()]
+    .filter((job) => job.status === "done" || job.status === "failed")
+    .sort((left, right) => left.createdAt - right.createdAt);
+  for (const job of finished.slice(0, jobs.size - MAX_RETAINED_JOBS)) {
+    jobs.delete(job.id);
+  }
+}
+
+/** 供界面查询蓝图文件的绝对路径与可访问 URL。 */
+export function blueprintFileUrl(artifactPath: string): string {
+  // artifactPath 形如 <cwd>/.temp/eda/success/<dir>/blueprint.json，
+  // 服务端以 /artifacts/<dir>/blueprint.json 暴露。
+  const marker = `${resolve(".temp/eda/success")}/`;
+  const index = artifactPath.indexOf(marker);
+  if (index < 0) return "";
+  const rest = artifactPath.slice(index + marker.length);
+  return `/artifacts/${rest.split("/").map(encodeURIComponent).join("/")}`;
+}

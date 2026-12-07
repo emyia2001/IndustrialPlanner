@@ -304,6 +304,105 @@ textarea {
   cursor: default;
 }
 
+/* ── 蓝图预览 ── */
+
+.blueprint-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.blueprint-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.blueprint-head h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.blueprint-status {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.blueprint-frame-wrap {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: #f8fafc;
+  /* 方形容器：产线多为瘦长或方块形，4:3 会裁掉上下。 */
+  aspect-ratio: 1 / 1;
+}
+
+.blueprint-frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+}
+
+/* 放大预览：浮层铺满可用区域，便于看清整条产线。 */
+.blueprint-section.expanded .blueprint-frame-wrap {
+  position: fixed;
+  inset: 40px;
+  aspect-ratio: auto;
+  z-index: 50;
+  box-shadow: 0 12px 60px rgb(0 0 0 / 60%);
+  border-color: var(--accent);
+}
+
+.blueprint-section.expanded::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background: rgb(0 0 0 / 70%);
+  z-index: 49;
+}
+
+.blueprint-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.blueprint-foot button {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.blueprint-foot button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.blueprint-foot button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.blueprint-foot .hint {
+  flex: 1;
+  min-width: 120px;
+  font-size: 11px;
+}
+
 /* ── 结果栏 ── */
 
 .result-content {
