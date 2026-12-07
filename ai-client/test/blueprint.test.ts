@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
+import { createRegistryContract } from "@/registry";
+import { BLUEPRINT_SCHEMA_VERSION } from "@/domain/document/blueprint-document";
+import { normalizeBlueprintDocument } from "@/shared/blueprints/blueprint-document-codec";
 import { generateBlueprint } from "../src/core/blueprint";
 import { createDefaultProgressProfile } from "../src/progress/model";
+
+/**
+ * 上游约定的虚拟仓库端点：指向基地仓库而非蓝图内的实体。
+ * 见 src/shared/blueprint-device-id-migration.ts 对 "warehouse" 前缀的保留处理。
+ */
+const isVirtualWarehouseEndpoint = (entityId: string): boolean =>
+  entityId === "warehouse" || entityId.startsWith("warehouse:");
 
 /**
  * 蓝图生成会真实调用上游 EDA 求解器，属于重型集成测试。
@@ -36,5 +46,35 @@ describe("蓝图生成", () => {
     } else {
       expect(result.message.length).toBeGreaterThan(0);
     }
+  }, 300_000);
+
+  it("产出的蓝图能被上游自己的校验器接受", async () => {
+    const result = await generateBlueprint({
+      planRequest: { targets: [{ itemId: "item_copper_nugget", perMinute: 10 }] },
+      profile: createDefaultProgressProfile(),
+      attempts: 1,
+    });
+    if (!result.ok || result.blueprint === null) return;
+
+    // 关键断言：不是「看起来像蓝图」，而是上游导入路径真正接受它。
+    const normalized = normalizeBlueprintDocument(result.blueprint);
+    expect(normalized).not.toBeNull();
+    expect(normalized!.schemaVersion).toBe(BLUEPRINT_SCHEMA_VERSION);
+
+    // 所有实体引用的设备定义都必须在游戏注册表内存在。
+    const registry = createRegistryContract();
+    const definitionIds = new Set(registry.entityDefinitions.map((definition) => definition.id));
+    const unknownDefinitions = normalized!.entityOrder.filter(
+      (entityId) => !definitionIds.has(normalized!.entities[entityId]?.definitionId ?? ""),
+    );
+    expect(unknownDefinitions).toEqual([]);
+
+    // 槽位链接两端要么是蓝图内实体，要么是虚拟仓库端点。
+    const entityIds = new Set(normalized!.entityOrder);
+    const danglingLinks = normalized!.slotLinks.filter((link) =>
+      ![link.source.entityId, link.target.entityId].every(
+        (entityId) => entityIds.has(entityId) || isVirtualWarehouseEndpoint(entityId),
+      ));
+    expect(danglingLinks).toEqual([]);
   }, 300_000);
 });
