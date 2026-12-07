@@ -1,0 +1,13 @@
+{
+  "name": "industrial-planner-ai-client",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "终末地集成工业 AI 规划客户端：按发展进度自动规划产出",
+  "scripts": {
+    "dev": "tsx --tsconfig tsconfig.json src/server/index.ts",
+    "start": "tsx --tsconfig tsconfig.json src/server/index.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --config vitest.config.ts"
+  }
+}

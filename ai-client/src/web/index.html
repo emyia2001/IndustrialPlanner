@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>终末地集成工业 · AI 规划客户端</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <h1>终末地集成工业 · AI 规划客户端</h1>
+    <div class="header-status" id="header-status">正在加载注册表…</div>
+  </header>
+
+  <main class="layout">
+    <!-- 左栏：发展进度 -->
+    <aside class="panel panel-progress">
+      <h2>发展进度</h2>
+      <p class="hint">勾选你目前已经解锁的内容。未解锁的设备与配方不会出现在规划结果里。</p>
+
+      <section class="field">
+        <label for="version-select">游戏版本</label>
+        <select id="version-select"></select>
+      </section>
+
+      <section class="field">
+        <span class="field-label">已解锁设备类型</span>
+        <div id="group-list" class="checklist"></div>
+      </section>
+
+      <section class="field">
+        <label class="checkbox-row">
+          <input type="checkbox" id="include-activity" />
+          <span>包含限时活动内容</span>
+        </label>
+      </section>
+
+      <section class="field">
+        <div class="summary-box" id="progress-summary"></div>
+      </section>
+
+      <section class="field">
+        <span class="field-label">预计可用内容</span>
+        <div class="summary-box" id="available-summary">—</div>
+      </section>
+    </aside>
+
+    <!-- 中栏：AI 对话 -->
+    <section class="panel panel-chat">
+      <h2>AI 规划对话</h2>
+
+      <details class="settings">
+        <summary>AI 连接设置</summary>
+        <div class="settings-body">
+          <label class="field">
+            <span>服务商</span>
+            <select id="provider-select"></select>
+          </label>
+          <label class="field">
+            <span>服务地址</span>
+            <input id="base-url" type="url" placeholder="https://api.deepseek.com/v1" />
+          </label>
+          <label class="field">
+            <span>模型</span>
+            <input id="model" type="text" placeholder="deepseek-chat" />
+          </label>
+          <label class="field">
+            <span>API Key</span>
+            <input id="api-key" type="password" placeholder="sk-…" autocomplete="off" />
+          </label>
+          <p class="hint">密钥只保存在本机浏览器，不会写入服务端磁盘。</p>
+        </div>
+      </details>
+
+      <div class="chat-log" id="chat-log">
+        <div class="chat-empty" id="chat-empty">
+          <p>先在左侧勾选你的进度，然后告诉我你想产出什么。</p>
+          <div class="suggestions" id="suggestions"></div>
+        </div>
+      </div>
+
+      <form class="chat-input" id="chat-form">
+        <textarea id="chat-text" rows="2" placeholder="例如：帮我规划每分钟 30 个灼铜块"></textarea>
+        <button type="submit" id="send-button">发送</button>
+      </form>
+    </section>
+
+    <!-- 右栏：规划结果 -->
+    <aside class="panel panel-result">
+      <h2>规划结果</h2>
+      <div class="result-actions">
+        <button type="button" id="blueprint-button" disabled>生成可放置蓝图</button>
+        <span class="hint" id="blueprint-hint">需先求解出方案</span>
+      </div>
+      <div id="result-content" class="result-content">
+        <p class="hint">AI 求解后，设备清单与瓶颈分析会显示在这里。</p>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
