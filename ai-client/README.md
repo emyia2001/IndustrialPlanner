@@ -1,185 +1,136 @@
-# 终末地集成工业 · AI 规划客户端
+# 终末地集成工业 · AI 规划
 
-基于 [IndustrialPlanner](https://github.com/hsyhhssyy/IndustrialPlanner) 的独立 AI 客户端。
+在 [IndustrialPlanner](https://github.com/hsyhhssyy/IndustrialPlanner) 之上的一层规划优化客户端。
 
-你告诉它「我现在的进度」和「我想产什么」，它给出设备清单、缺料与瓶颈分析，并能一键生成可直接导入规划器的蓝图。
-
-**本目录不改动上游任何 `src/` 代码**，只通过上游公开导出调用其求解器与 EDA 摆位能力。
+**不改上游任何 `src/` 代码**，只通过公开导出调用其求解器与 EDA 摆位能力。
 
 ---
 
-## 它能做什么
+## 设计思路
 
-| 能力 | 说明 |
-| --- | --- |
-| 自然语言定目标 | 「帮我规划每分钟 30 个灼铜块」→ 自动解析成规划参数 |
-| 按进度推荐内容 | 依据你勾选的已解锁设备与版本，指出哪些产线现在能做、哪些还做不了 |
-| 解释结果与瓶颈 | 设备台数、缺料根因、副产物积压、物料循环、总耗电 |
-| 自动选配方分支 | 同一物品有多条生产路线时，AI 会对比后选择 |
-| 自动排出产线 | 求解成功后**不用点任何按钮**，产线布局直接在右栏渲染并可运行仿真 |
+上游有两个现成的确定性引擎：
+
+| 引擎 | 职责 | 现状 |
+| --- | --- | --- |
+| 生产规划求解器 | 目标 → 配方树、设备台数、缺料 | 配方按「wiki 默认 → ID 字母序」固定选，不做成本优化 |
+| EDA 布局求解器 | 配方树 → 可放置蓝图 | 模拟退火 + 规则布线 + 真仿真验收，已用 Optuna 调过超参 |
+
+所以这个客户端**不去重写它们**，而是补上它们缺的三样东西：
+
+```
+自然语言 ──[AI 解析]──> GoalSpec ──[路线优化器]──> 更省的配方组合
+                                              │
+                                              ├──[预算编排]──> 按规模决定的搜索参数
+                                              ├──[种子复用]──> 同类目标热启动
+                                              └──[EDA]──────> 可放置蓝图
+                                                     │
+                                          [AI/模板解释] ──> 人话结论
+```
+
+AI 只做两件事：**把话翻译成参数**、**把结果翻译成人话**。搜索、求解、排布全部由算法完成。
+
+---
+
+## 六个优化方向
+
+### 1. 路线优化器（核心）
+
+**问题**：上游默认配方是固定优先级，不是成本优化。实测 262 个可生产物品里有 **57 个（21.8%）有多条生产路线**，最多 12 条。
+
+**做法**：坐标下降 + 随机扰动重启，用上游 `computeProductionPlan` 评估。目标函数支持功率、台数、占地、副产物、外料五种权重。
+
+**实测收益**（30/min）：
+
+| 目标 | 默认 | 优化后 | 变化 | 耗时 |
+| --- | --- | --- | --- | --- |
+| 赫铜块（省电） | 552.5 kW / 28.3 台 | 290 kW / 17 台 | **-47.5% 功率** | 29 ms |
+| 液化息壤（省电） | 130 kW | 62.5 kW | **-51.9%** | 7 ms |
+| 辉铜（省电） | 445 kW | 270 kW | -39.3% | 16 ms |
+| 息壤粉（平衡） | 150 kW | 100 kW | -33.3% | 4 ms |
+
+求解器单次 0.04–0.25 ms，所以几百次评估只需几十毫秒。
+
+### 2. EDA 预算编排
+
+**问题**：摆位参数是固定默认值。实测灼铜块 30/min 要枚举 **65 种矩形尺寸**，每种 1.6 万次提案，大量预算花在注定失败的组合上。
+
+**做法**：按设备占地 + 用户取向（快速 / 平衡 / 紧凑）推导起始面积、面积目标、尝试次数、副产物策略、并发数。失败后自动放宽参数重试一次。
+
+**实测**：小产线排布从 67 秒降到 **1 秒**（分块执行 + 达成立即停）。
+
+### 3. 种子复用
+
+**问题**：上游支持 `--seed search-seed.json` 续搜，成功后也会写出种子，但没有任何复用机制。
+
+**做法**：按「目标 + 配方选择」建签名索引，成功后入库，下次同目标自动带上。上游会校验 `requestKey`，不匹配自动退回冷启动。
+
+**注意**：方案名参与 `requestKey` 指纹，所以必须用**稳定名称**。用时间戳会导致种子永远匹配不上——这是实测踩到的坑。
+
+**实测**：赫铜块 30/min 第二次排布 41s → **30s**，`seedReused: true`。
+
+### 4. 解释层
+
+结构化事实（指标对比、改动明细、缺料、副产物、循环、排布结果）→ 模板或模型改写。模型只允许组织语言，不允许新增数字。没有 API Key 时用模板，信息量相同。
+
+### 5. 拆解再组合
+
+按设备面积占比找可独立的大子树（如「赤铜块」「明状赤铜」），给出拆解建议与预计搜索量下降；确认后每个子产线独立优化并出图，分别预览。小产线（面积 <150 格或台数 <6）不建议拆。
+
+### 6. 进度一致性校验
+
+只读检查：目标在当前进度下有没有配方、保存的配方选择是否被版本或分组排除。只提示，不自动改写。
+
+---
+
+## 一个必须知道的取舍
+
+上游 EDA **不支持导出「明晦炉环境转化」产线**。这类路线往往更省电，但一旦选中，排布会直接失败。
+
+因此「要出图」时，路线优化器会排除环境转化候选，并在界面上明确告知差距：
+
+> 为支持出图已排除环境转化路线；若只看规划，整链还能再省 86.2% 功率。
+
+这是上游能力边界，不是本客户端的 bug。
 
 ---
 
 ## 快速开始
 
 ```bash
-# 在仓库根目录先装一次上游依赖（本客户端复用它们）
+# 仓库根目录：上游依赖 + 本地规划器（预览用）
 npm install
+npx vite --port 5187
 
-# 启动 AI 客户端
-npm run --prefix ai-client dev
-# 或直接：
+# 启客户端
 npx tsx --tsconfig ai-client/tsconfig.json ai-client/src/server/index.ts
 ```
 
 打开 http://127.0.0.1:5180
 
-1. 左栏勾选你目前的**发展进度**（版本 + 已解锁设备类型）
-2. 中栏展开「AI 连接设置」，填服务地址、模型与 API Key
-3. 输入你想产出什么——**产线布局会自动出现在右栏**，可直接点「运行仿真」
+1. 左栏勾选发展进度（未解锁内容不进入规划）
+2. 中栏输入目标，例如「每分钟 30 个赫铜块，尽量省电」
+3. 右栏看「默认 → 优化」对比；勾选自动排布时会出图
 
-端口可用环境变量覆盖：`AI_CLIENT_PORT=8080 npx tsx ...`
+**不填 API Key 也能用**：意图解析走本地规则，解释走模板。
 
 ### 本地预览的先决条件
 
-自动预览要用上游的 embed 查看器。启动时会自动探测本地 IndustrialPlanner：
-
-```bash
-# 另开一个终端，在仓库根目录启动上游
-npx vite --port 5187
-```
-
-探测到就自动用本地查看器（`127.0.0.1` 双向 loopback 被上游 embed 允许）。
-也可以用 `PLANNER_VIEWER_BASE` 显式指定查看器地址：
-
-```bash
-PLANNER_VIEWER_BASE=http://127.0.0.1:5187/ npx tsx --tsconfig ai-client/tsconfig.json ai-client/src/server/index.ts
-```
-
-没探测到也不会报错：求解与设备清单照常工作，只是布局预览会提示需要 HTTPS 或本地查看器，并给出蓝图地址供手动导入。
+上游 embed 只接受 HTTPS 或「双向 loopback HTTP」。启动时会自动探测本地 IndustrialPlanner（`127.0.0.1:5173` / `5187`），也可用 `PLANNER_VIEWER_BASE` 指定。
 
 ---
 
-## AI 服务配置
+## AI 配置
 
-支持任何 **OpenAI 兼容**的 `/chat/completions` 接口，并且需要支持 function calling。
+任何 OpenAI 兼容、支持 function calling 的服务：
 
-| 服务商 | 服务地址 | 常用模型 |
+| 服务商 | 地址 | 模型 |
 | --- | --- | --- |
 | DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
 | OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
 | Moonshot | `https://api.moonshot.cn/v1` | `moonshot-v1-8k` |
 | Ollama | `http://127.0.0.1:11434/v1` | `qwen2.5` |
 
-API Key 只保存在浏览器 localStorage，随每次请求转发；服务端不写盘、不记日志。对话历史由浏览器维护，服务端无状态。
-
----
-
-## 发展进度是怎么建模的
-
-上游没有任何「解锁」概念，因此本客户端自己定义了一套进度档案，数据全部从现有注册表推导，无需人工维护清单：
-
-```ts
-interface ProgressProfile {
-  version: "1.0" | "1.4" | "1.6" | "1.7";  // 依据配方标签 introduced:*
-  entityGroups: string[];                   // 依据实体 uiGroup
-  extraRecipeIds: string[];                 // 额外解锁的配方
-  excludedRecipeIds: string[];              // 额外排除的配方
-  includeActivityContent: boolean;          // 是否包含限时活动内容
-}
-```
-
-**关键点：未解锁的配方不会进入求解索引。** 过滤后的注册表交给上游 `buildProductionPlanningIndex` 后，求解器根本看不到这些候选，因此 AI 不可能规划出你还没有的设备。如果目标在当前进度下无法生产，会明确告诉你「缺什么、没有配方」，而不是给一个错误方案。
-
-实测效果（目标：灼铜块 30/min）：
-
-| 进度 | 结果 |
-| --- | --- |
-| 全部解锁 | 30.8 台设备，602.5 kW，副产污水 150/min |
-| 关掉「高级制造」 | 无法生产，缺 30/min，标注「无配方」 |
-| 关掉「资源与电力」 | 缺料 707/min（抽水泵不可用） |
-
----
-
-## 产线预览是怎么工作的
-
-求解成功后会自动走这条链路，用户不需要点按钮：
-
-```
-solve_plan → /api/blueprint/job（异步入队）→ 轮询状态 → /artifacts/<dir>/blueprint.json
-                                                        ↓
-                              iframe 嵌入上游 embed 查看器（官方消息协议）
-```
-
-几个关键点：
-
-- **异步队列**：EDA 摆位会吃满 CPU，同步等会让浏览器卡住几十秒到几分钟，期间连对话都发不出去。现在入队即返回，界面轮询；服务端一次只算一个，避免抢核。
-- **按签名去重**：同一份目标/供应/配方选择不会重复排布。
-- **查看器地址自动探测**：启动时依次尝试 `PLANNER_VIEWER_BASE`、`127.0.0.1:5173`、`127.0.0.1:5187`，找到本地 IndustrialPlanner 就用它。也可以用 `PLANNER_VIEWER_BASE` 显式指定。
-- **只读与仿真控制走官方协议**：只用 `start` / `pause` / `setView` / `zoom` / `pan` 等公开命令，不碰任何私有接口。
-
-### 部署到 HTTPS 时的要求
-
-上游 embed 只接受两类蓝图地址（见 `src/app/embed/blueprint-source.ts`）：
-
-1. **HTTPS**
-2. **双向 loopback HTTP** —— 查看器页与蓝图都必须落在 `127.0.0.1` / `localhost`
-
-所以：
-
-| 场景 | 结果 |
-| --- | --- |
-| 本地 `127.0.0.1` 查看器 + 本地蓝图 | ✅ 可直接预览 |
-| 线上 HTTPS 站点 | ✅ 可直接预览 |
-| 本地 HTTP 蓝图 + 线上 HTTPS 查看器 | ❌ 会被拒绝并提示原因 |
-
-不满足时界面会明确说明，并给出蓝图地址供你手动在规划器里导入。
-
----
-
-## AI 如何操作规划器
-
-AI 不直接生成大段 JSON，而是像人一样分步操作规划器。它可以使用这些工具：
-
-| 工具 | 作用 |
-| --- | --- |
-| `search_items` | 按中文名或 ID 查物品，返回 itemId、是否可生产、默认产量 |
-| `list_item_recipes` | 列出某物品的全部生产候选（设备、耗时、输入输出） |
-| `set_targets` | 设定产出目标 |
-| `set_supplies` | 声明已有外部物料（可标记无限供应） |
-| `set_recipe_choice` | 指定某物品用哪条配方 |
-| `clear_recipe_choice` | 恢复默认配方 |
-| `solve_plan` | 求解，返回设备台数、缺料、副产物 |
-| `analyze_bottlenecks` | 对最近一次求解做瓶颈分析 |
-| `get_progress_summary` | 查看当前进度与可用内容规模 |
-
-参数用 zod 校验。工具报错不会中断对话，而是作为消息回给模型自行纠正；单轮最多 8 次工具调用，避免死循环。
-
----
-
-## 目录结构
-
-```
-ai-client/
-├── src/
-│   ├── progress/
-│   │   ├── model.ts          # 进度档案类型与默认档位
-│   │   └── filter.ts         # 按进度过滤注册表（核心）
-│   ├── core/
-│   │   ├── catalog.ts        # AI 可读词表：中文名、候选枚举
-│   │   ├── solver.ts         # 包装上游求解器 + 瓶颈解释 + 电力汇总
-│   │   └── blueprint.ts      # 调用上游 EDA 产出可放置蓝图
-│   ├── ai/
-│   │   ├── provider.ts       # OpenAI 兼容客户端
-│   │   ├── tools.ts          # 9 个 function calling 工具
-│   │   ├── prompts.ts        # 系统提示词
-│   │   └── orchestrator.ts   # 多轮工具调用循环
-│   ├── server/
-│   │   ├── routes.ts         # HTTP 路由与静态托管
-│   │   └── index.ts          # 入口
-│   └── web/                  # 三栏界面（原生 JS，无构建步骤）
-└── test/                     # 51 个单元测试
-```
+Key 只存在浏览器 localStorage，随请求转发；服务端不写盘、不记日志。
 
 ---
 
@@ -187,26 +138,53 @@ ai-client/
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/api/progress` | 当前进度、可用内容规模、查看器地址 |
-| POST | `/api/progress` | 切换进度并返回新的可用规模 |
-| POST | `/api/catalog/search` | 检索物品 |
-| POST | `/api/catalog/candidates` | 某物品的全部生产候选 |
-| POST | `/api/solve` | 求解（不需要 AI Key） |
-| POST | `/api/chat` | AI 对话（工具调用编排） |
-| POST | `/api/blueprint/job` | 入队异步排布，立刻返回 jobId |
-| GET | `/api/blueprint/job/:id` | 查询排布状态与蓝图 URL |
-| POST | `/api/blueprint` | 同步排布（脚本用，会阻塞到完成） |
-| GET | `/artifacts/<dir>/blueprint.json` | 蓝图产物（带 CORS，供 embed 读取） |
+| GET | `/api/config` | 目标预设、出图取向、种子统计、查看器地址 |
+| GET/POST | `/api/progress` | 读取 / 切换发展进度 |
+| POST | `/api/plan` | **一站式**：解析 → 路线优化 → 预算编排 → 解释 |
+| POST | `/api/plan/decompose` | 拆解为子产线并分别排队出图 |
+| GET | `/api/blueprint/job/:id` | 排布任务状态 |
+| POST | `/api/catalog/search` | 物品检索 |
+| GET | `/artifacts/:dir/blueprint.json` | 蓝图产物（CORS） |
 
-示例：
+`/api/plan` 请求：
 
-```bash
-curl -X POST http://127.0.0.1:5180/api/solve \
-  -H 'content-type: application/json' \
-  -d '{
-    "profile": {"version":"1.7","entityGroups":["basicProduction","advancedManufacturing","agriculture","resourcePower","beltLogistics","pipeLogistics","warehouse"]},
-    "request": {"targets":[{"itemId":"item_copper_enr2","perMinute":30}]}
-  }'
+```json
+{
+  "profile": { "version": "1.7", "entityGroups": ["basicProduction", "advancedManufacturing"] },
+  "text": "每分钟 30 个赫铜块，尽量省电",
+  "objective": "power",        // 可省略，跟随文字
+  "edaMode": "quick",          // 可省略
+  "withBlueprint": true,
+  "ai": { "baseUrl": "https://api.deepseek.com/v1", "apiKey": "sk-…", "model": "deepseek-chat" }
+}
+```
+
+---
+
+## 目录结构
+
+```
+ai-client/src/
+├── core/
+│   ├── objectives.ts          # 指标提取、权重、归一化打分
+│   ├── route-optimizer.ts     # 方向 1：坐标下降 + 随机重启
+│   ├── eda-orchestrator.ts    # 方向 2：预算编排 + 失败调整
+│   ├── seed-registry.ts       # 方向 3：种子索引与复用
+│   ├── decompose.ts           # 方向 5：切口分析
+│   ├── solver.ts              # 上游求解器包装
+│   ├── catalog.ts             # 词表与候选枚举
+│   └── blueprint.ts           # EDA 驱动 + 异步队列
+├── ai/
+│   ├── interpret.ts           # 自然语言 → GoalSpec（含本地规则兜底）
+│   ├── explain.ts             # 事实 → 人话（含模板兜底）
+│   ├── spec.ts                # GoalSpec 定义
+│   └── provider.ts            # OpenAI 兼容客户端
+├── progress/
+│   ├── model.ts               # 进度档案
+│   ├── filter.ts              # 按进度过滤注册表
+│   └── validate.ts            # 方向 6：一致性校验
+├── server/routes.ts           # 一站式接口
+└── web/                       # 三栏界面（原生 JS，无构建）
 ```
 
 ---
@@ -218,39 +196,29 @@ cd ai-client
 npx vitest run --config vitest.config.ts
 ```
 
-覆盖三块：
-
-- **进度过滤**：版本线解析、分组过滤、阵型一致性、显式解锁与排除的优先级
-- **求解包装**：正常求解、产量线性、未知物品拒绝、外部供应生效、进度约束真实生效、耗电汇总
-- **工具层**：9 个工具的参数校验与返回值、编排循环的多轮工具调用、历史裁剪
-- **蓝图生成**：不可生产目标提前拒绝；产出蓝图通过上游 `normalizeBlueprintDocument` 校验，且实体引用与槽位链接全部有效
+覆盖：目标函数、路线优化器（含可复现性与硬约束）、预算编排、拆解门槛、进度校验、种子签名、本地规则解析、蓝图生成与上游校验器接受度、异步队列去重。
 
 ---
 
 ## 已知限制
 
-- **蓝图生成较慢**：EDA 摆位是组合搜索，小目标约 1 秒，复杂产线可能需要数分钟。默认每次 20 次尝试，可在请求里调整。生成期间界面可继续对话。
-- **排布是串行的**：同时只算一份，避免多任务抢满 CPU；排队中的请求会复用相同签名的任务。
-- **预览依赖上游 embed**：需要 HTTPS，或查看器与蓝图都在本地 loopback，详见上文。
-- **上游不计算电力**：本客户端按「设备台数 × 单台功率」自行汇总，是估算值，不含供电桩覆盖范围。
-- **蓝图产物落在 `.temp/eda/`**：该目录会被上游清理，长期保存需自行导出。
-- **蓝图内含虚拟仓库端点**：槽位链接会指向 `entityId: "warehouse"`，这是上游约定的跨基地仓库代理，不在蓝图实体列表内，属正常语义。
-- **不支持模块配平**：本客户端固定 `useModules: false`，模块候选不在候选列表里。
-- **配方名可能退化为组合名**：上游只有 101/358 条配方有中文名 key，其余用「设备名 · 产物名」组合显示（与上游界面一致）。
-- **依赖上游内部导出**：上游 v3 仍在快速演进，接口变动会表现为编译错误。升级上游后请先跑 `npx tsc -p ai-client/tsconfig.json --noEmit`。
-
----
+- **出图损失省电**：环境转化路线无法导出，见上文取舍说明。
+- **排布仍是串行**：一次只算一个，避免抢满 CPU；相同签名的任务会复用。
+- **种子只在同目标完全一致时命中**：配方选择或目标一变就退回冷启动（上游 `requestKey` 校验）。
+- **拆解只做切口建议与独立出图**：多张蓝图需要玩家自行在同一基地拼接。
+- **蓝图产物在 `.temp/eda/`**：会被上游清理，长期保存需自行导出。
+- **配方名可能显示为组合名**：上游只有 101/358 条配方有中文名 key，其余用「设备名 · 产物名」（与上游界面一致）。
 
 ## 与上游的关系
 
-本目录是**增量**的，不修改上游任何文件：
+增量目录，不修改上游文件：
 
-- 复用 `@/registry` 构建注册表
-- 复用 `@/app/shell/production-planning/production-planning-model` 求解
-- 复用 `@/scripts/eda/planning-input` 与 `planner-runner` 做蓝图
-- 通过 tsconfig `paths` 把 `@/*` 指向 `../src/*`
+- `@/registry` 构建注册表
+- `@/app/shell/production-planning/production-planning-model` 求解
+- `@/scripts/eda/planning-input` + `planner-runner` 排布
+- `@/blueprint-planner/*` 预算与种子类型
 
-同步上游时只需 `git merge upstream/v3`，冲突只会出现在本目录之外的可能性很低。
+上游升级后先跑 `npx tsc -p ai-client/tsconfig.json --noEmit`。
 
 ## 许可证
 

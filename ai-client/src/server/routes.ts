@@ -1,32 +1,36 @@
 /**
- * HTTP 服务。
+ * HTTP 服务（v2）。
  *
- * 只做三件事：托管静态界面、暴露规划 API、代理 AI 对话。
- * 用 node:http 手写路由，避免引入额外框架依赖。
+ * 与 v1 的差别：不再暴露「AI 逐步调工具」的多轮对话，而是一条直线：
+ *   自然语言 → 解析成 GoalSpec → 路线优化 → （可选）排布 → 解释
+ *
+ * 除了解析和解释这两步会调用模型，其余全部是确定性算法。
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  filterRegistryByProgress,
-  getBaseRegistry,
-} from "../progress/filter";
+import { filterRegistryByProgress, getBaseRegistry } from "../progress/filter";
 import { normalizeProgressProfile, type ProgressProfile } from "../progress/model";
+import { resolveRegistryDisplayName } from "@/shared/i18n";
 import {
   createRegistryLookup,
-  getItemCandidates,
   searchItems,
   summarizeCatalog,
 } from "../core/catalog";
 import {
   PlannerInputError,
+  buildPlanReport,
   createSolverContext,
-  solvePlan,
-  aggregateDevicesByMachine,
   type PlanRequest,
 } from "../core/solver";
-import { createEmptyDraft, type PlanningDraft } from "../ai/tools";
+import { optimizeRoutes, type OptimizeOptions } from "../core/route-optimizer";
+import { OBJECTIVE_PRESETS, type ObjectivePresetId } from "../core/objectives";
+import {
+  decideEdaConfiguration,
+  readEdaFacts,
+  type EdaMode,
+} from "../core/eda-orchestrator";
 import {
   blueprintFileUrl,
   enqueueBlueprint,
@@ -34,9 +38,13 @@ import {
   getBlueprintJob,
   jobSignature,
 } from "../core/blueprint";
-import { runAgentTurn, trimHistory } from "../ai/orchestrator";
-import { ProviderError, type ChatMessage, type ProviderConfig } from "../ai/provider";
-import { buildSuggestedPrompts } from "../ai/prompts";
+import { seedStats } from "../core/seed-registry";
+import { proposeDecomposition } from "../core/decompose";
+import { validateAgainstProgress } from "../progress/validate";
+import { interpretGoal } from "../ai/interpret";
+import { explainPlan } from "../ai/explain";
+import type { ProviderConfig } from "../ai/provider";
+import type { GoalSpec } from "../ai/spec";
 
 const PORT = Number(process.env.AI_CLIENT_PORT ?? 5180);
 const WEB_DIR = resolve(fileURLToPath(new URL("../web", import.meta.url)));
@@ -48,17 +56,11 @@ export interface ServerContext {
   readonly solver: ReturnType<typeof createSolverContext>;
 }
 
-/**
- * 进度变更会重建受限注册表。
- *
- * 注册表构建有成本，所以按「进度档案签名」缓存，同一档案重复请求不重建。
- */
 let cache: { signature: string; context: ServerContext } | null = null;
 
 function resolveContext(profile: ProgressProfile): ServerContext {
   const signature = JSON.stringify(profile);
   if (cache?.signature === signature) return cache.context;
-
   const base = getBaseRegistry();
   const filtered = filterRegistryByProgress(base, profile);
   const lookup = createRegistryLookup(filtered.registry);
@@ -80,12 +82,9 @@ export function startServer(): void {
         return;
       }
       const status = error instanceof PlannerInputError ? 400 : 500;
-      sendJson(response, status, {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      sendJson(response, status, { error: error instanceof Error ? error.message : String(error) });
     });
   });
-
   server.listen(PORT, () => {
     console.log(`终末地 AI 规划客户端已启动：http://127.0.0.1:${PORT}`);
   });
@@ -94,75 +93,50 @@ export function startServer(): void {
 async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
 
+  if (url.pathname === "/api/config" && request.method === "GET") return handleConfig(response);
   if (url.pathname === "/api/progress" && request.method === "GET") {
-    return handleGetProgress(response);
+    const context = cacheContext();
+    return sendJson(response, 200, {
+      profile: context.profile,
+      summary: summarizeCatalog(context.registry, context.solver.index),
+      viewerBase: resolveViewerBase(),
+    });
   }
-  if (url.pathname === "/api/progress" && request.method === "POST") {
-    return handleSetProgress(request, response);
-  }
-  if (url.pathname === "/api/catalog/summary" && request.method === "POST") {
-    return handleSummary(request, response);
-  }
-  if (url.pathname === "/api/catalog/search" && request.method === "POST") {
-    return handleSearch(request, response);
-  }
-  if (url.pathname === "/api/catalog/candidates" && request.method === "POST") {
-    return handleCandidates(request, response);
-  }
-  if (url.pathname === "/api/solve" && request.method === "POST") {
-    return handleSolve(request, response);
-  }
-  if (url.pathname === "/api/blueprint" && request.method === "POST") {
-    return handleBlueprint(request, response);
-  }
-  if (url.pathname === "/api/blueprint/job" && request.method === "POST") {
-    return handleEnqueueBlueprint(request, response);
+  if (url.pathname === "/api/progress" && request.method === "POST") return handleSetProgress(request, response);
+  if (url.pathname === "/api/catalog/search" && request.method === "POST") return handleSearch(request, response);
+  if (url.pathname === "/api/plan" && request.method === "POST") return handlePlan(request, response);
+  if (url.pathname === "/api/plan/decompose" && request.method === "POST") {
+    return handleDecompose(request, response);
   }
   if (url.pathname.startsWith("/api/blueprint/job/") && request.method === "GET") {
     return handleBlueprintJob(url.pathname.slice("/api/blueprint/job/".length), response);
   }
-  if (url.pathname.startsWith("/artifacts/")) {
-    return serveArtifact(url.pathname, response);
-  }
-  if (url.pathname === "/api/chat" && request.method === "POST") {
-    return handleChat(request, response);
-  }
-  if (url.pathname.startsWith("/api/")) {
-    return sendJson(response, 404, { error: "未知接口" });
-  }
+  if (url.pathname.startsWith("/artifacts/")) return serveArtifact(url.pathname, response);
+  if (url.pathname.startsWith("/api/")) return sendJson(response, 404, { error: "未知接口" });
 
   return serveStatic(url.pathname, response);
 }
 
-function handleGetProgress(response: ServerResponse): void {
-  const context = resolveContext(normalizeProgressProfile(undefined));
+function cacheContext(): ServerContext {
+  return cache?.context ?? resolveContext(normalizeProgressProfile(undefined));
+}
+
+async function handleConfig(response: ServerResponse): Promise<void> {
+  const seeds = await seedStats().catch(() => ({ count: 0, averageArea: 0 }));
   sendJson(response, 200, {
-    profile: context.profile,
-    summary: summarizeCatalog(context.registry, context.solver.index),
     viewerBase: resolveViewerBase(),
+    objectives: Object.values(OBJECTIVE_PRESETS).map((preset) => ({
+      id: preset.id,
+      label: preset.label,
+      description: preset.description,
+    })),
+    edaModes: [
+      { id: "quick", label: "快速出图", description: "接受更大面积，优先拿到可用布局" },
+      { id: "balanced", label: "平衡", description: "按默认预算搜索" },
+      { id: "compact", label: "紧凑省地", description: "多花时间压缩面积" },
+    ],
+    seeds,
   });
-}
-
-/**
- * 蓝图查看器地址。
- *
- * 上游 embed 只允许「HTTPS」或「双向 loopback HTTP」两种蓝图地址
- * （见 src/app/embed/blueprint-source.ts 的 resolveEmbedFileUrl）。
- * 因此本地跑时查看器也必须落在 127.0.0.1，否则本地蓝图会被拒绝。
- *
- * 优先级：PLANNER_VIEWER_BASE 环境变量 > 检测到的本地规划器 > 上游官方站点。
- */
-function resolveViewerBase(): string {
-  const fromEnv = process.env.PLANNER_VIEWER_BASE?.trim();
-  if (fromEnv !== undefined && fromEnv.length > 0) return fromEnv;
-  return LOCAL_PLANNER_VIEWER ?? "https://endfield.amiyabot.com/";
-}
-
-/** 由启动脚本探测到的本地 IndustrialPlanner 地址；未探测到则为 null。 */
-let LOCAL_PLANNER_VIEWER: string | null = null;
-
-export function setLocalPlannerViewer(base: string | null): void {
-  LOCAL_PLANNER_VIEWER = base;
 }
 
 async function handleSetProgress(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -173,19 +147,6 @@ async function handleSetProgress(request: IncomingMessage, response: ServerRespo
     profile: context.profile,
     summary: summarizeCatalog(context.registry, context.solver.index),
     viewerBase: resolveViewerBase(),
-    suggestions: buildSuggestedPrompts({
-      profile: context.profile,
-      summary: summarizeCatalog(context.registry, context.solver.index),
-    }),
-  });
-}
-
-async function handleSummary(request: IncomingMessage, response: ServerResponse): Promise<void> {
-  const body = await readJson(request);
-  const context = resolveContext(normalizeProgressProfile(body.profile));
-  sendJson(response, 200, {
-    summary: summarizeCatalog(context.registry, context.solver.index),
-    profile: context.profile,
   });
 }
 
@@ -198,117 +159,201 @@ async function handleSearch(request: IncomingMessage, response: ServerResponse):
   });
 }
 
-async function handleCandidates(request: IncomingMessage, response: ServerResponse): Promise<void> {
-  const body = await readJson(request);
-  const context = resolveContext(normalizeProgressProfile(body.profile));
-  const itemId = typeof body.itemId === "string" ? body.itemId : "";
-  sendJson(response, 200, {
-    candidates: getItemCandidates(itemId, context.registry, context.solver.index, context.lookup),
-  });
-}
-
-async function handleSolve(request: IncomingMessage, response: ServerResponse): Promise<void> {
-  const body = await readJson(request);
-  const context = resolveContext(normalizeProgressProfile(body.profile));
-  const planRequest = readPlanRequest(body.request);
-  const report = solvePlan(context.solver, planRequest);
-  sendJson(response, 200, {
-    ok: report.ok,
-    targets: report.targets,
-    devices: report.devices,
-    machineTotals: aggregateDevicesByMachine(report),
-    totalDeviceCount: report.totalDeviceCount,
-    powerDemandKw: report.powerDemandKw,
-    shortages: report.shortages,
-    surpluses: report.surpluses,
-    cycles: report.cycles,
-  });
-}
-
 /**
- * 同步生成蓝图：入队后等待完成再返回。
+ * 一站式规划。
  *
- * 保留给脚本与命令行使用；界面一律走异步端点，否则生成期间无法继续对话。
+ * 解析与解释是可选增强：没给 Key 时前者走本地规则、后者走模板，
+ * 路线优化与排布始终可用。
  */
-async function handleBlueprint(request: IncomingMessage, response: ServerResponse): Promise<void> {
+async function handlePlan(request: IncomingMessage, response: ServerResponse): Promise<void> {
   const body = await readJson(request);
   const context = resolveContext(normalizeProgressProfile(body.profile));
-  const planRequest = readPlanRequest(body.request);
-  if (planRequest.targets.length === 0) {
-    throw new PlannerInputError("没有规划目标，无法生成蓝图。");
+  const provider = readProvider(body.ai);
+
+  const explicitTargets = readTargets(body.targets);
+  let spec: GoalSpec;
+  let warnings: string[] = [];
+
+  if (explicitTargets.length > 0) {
+    spec = {
+      targets: explicitTargets,
+      supplies: readSupplies(body.supplies),
+      objective: readObjective(body.objective) ?? "balanced",
+      edaMode: readEdaMode(body.edaMode) ?? "balanced",
+      constraints: readConstraints(body.constraints),
+      source: "explicit",
+      notes: "",
+    };
+  } else {
+    const text = typeof body.text === "string" ? body.text : "";
+    if (text.trim().length === 0) throw new PlannerInputError("请提供目标物品，或用自然语言描述需求。");
+    const interpreted = await interpretGoal({
+      text,
+      registry: context.registry,
+      index: context.solver.index,
+      provider,
+    });
+    spec = {
+      ...interpreted.spec,
+      // 请求里显式给的取向优先于模型解析结果。
+      objective: readObjective(body.objective) ?? interpreted.spec.objective,
+      edaMode: readEdaMode(body.edaMode) ?? interpreted.spec.edaMode,
+    };
+    warnings = [...interpreted.warnings];
   }
-  const blueprintRequest = {
-    planRequest,
+
+  if (spec.targets.length === 0) throw new PlannerInputError("没有解析出有效目标。");
+
+  // 方向 6：进度一致性校验，只提示不改写。
+  const progressIssues = validateAgainstProgress(getBaseRegistry(), {
     profile: context.profile,
-    attempts: typeof body.attempts === "number" ? body.attempts : 20,
+    targets: spec.targets,
+    supplies: spec.supplies,
+    recipeChoices: {},
+  });
+  warnings = [...warnings, ...progressIssues.map((issue) => issue.message)];
+
+
+  // 方向 1：路线优化。需要出图时排除 EDA 无法导出的环境转化路线。
+  const requireEdaCompatible = body.withBlueprint === true;
+  const optimizeOptions: OptimizeOptions = {
+    targets: spec.targets,
+    supplies: spec.supplies,
+    preset: spec.objective,
+    constraints: spec.constraints,
+    requireEdaCompatible,
+  };
+  const optimized = optimizeRoutes(context.registry, context.solver.index, optimizeOptions);
+  if (requireEdaCompatible && !optimized.edaCompatible) {
+    warnings.push("这条产线在当前进度下只能用环境转化配方，EDA 无法导出蓝图；已保留规划结果但不排布。");
+  }
+
+  /**
+   * 出图约束的代价说明。
+   *
+   * 环境转化路线往往更省电，但 EDA 无法导出。这里额外算一次不受限的方案，
+   * 把「为了出图多花多少」明确告诉玩家，而不是让他以为优化没效果。
+   */
+  let edaTradeoff: { readonly powerPct: number; readonly note: string } | null = null;
+  if (requireEdaCompatible) {
+    const unconstrained = optimizeRoutes(context.registry, context.solver.index, {
+      ...optimizeOptions,
+      requireEdaCompatible: false,
+    });
+    if (
+      unconstrained.optimized.feasible
+      && optimized.optimized.feasible
+      && optimized.optimized.metrics.powerKw > 1
+      && unconstrained.optimized.metrics.powerKw < optimized.optimized.metrics.powerKw * 0.98
+    ) {
+      const extra = (optimized.optimized.metrics.powerKw / unconstrained.optimized.metrics.powerKw - 1) * 100;
+      edaTradeoff = {
+        powerPct: Math.round(extra * 10) / 10,
+        note: `为支持出图已排除环境转化路线；若只看规划，整链还能再省 ${extra.toFixed(1)}% 功率。`,
+      };
+      warnings.push(edaTradeoff.note);
+    }
+  }
+
+  // 用优化后的配方直接生成可读报告（缺料、副产物、循环）。
+  const report = buildPlanReport(context.solver, optimized.optimized.result);
+  const issues = {
+    shortages: report.shortages.map((shortage) => ({
+      name: shortage.name,
+      missingPerMinute: shortage.missingPerMinute,
+      hasNoRecipe: shortage.hasNoRecipe,
+    })),
+    surpluses: report.surpluses.map((surplus) => ({ name: surplus.name, perMinute: surplus.perMinute })),
+    cycles: report.cycles.map((cycle) => cycle.message),
   };
 
-  const job = findActiveJobBySignature(jobSignature(blueprintRequest)) ?? enqueueBlueprint(blueprintRequest);
-  const finished = await waitForJob(job.id, 15 * 60 * 1000);
-  if (finished === null) {
-    sendJson(response, 504, { error: "蓝图生成超时。" });
-    return;
-  }
-  const result = finished.result;
-  sendJson(response, 200, {
-    ok: result?.ok ?? false,
-    message: result?.message ?? finished.error ?? "生成失败。",
-    artifactPath: result?.artifactPath ?? null,
-    blueprintUrl: result?.artifactPath ? blueprintFileUrl(resolve(result.artifactPath, "blueprint.json")) : null,
-    attempts: result?.attempts ?? 0,
-    successes: result?.successes ?? 0,
-    elapsedMs: result ? Math.round(result.elapsedMs) : 0,
-    blueprintSummary: result?.blueprint === null || result?.blueprint === undefined
-      ? null
-      : {
-          blueprintId: result.blueprint.blueprintId,
-          name: result.blueprint.name,
-          entityCount: result.blueprint.entityOrder.length,
-        },
-  });
-}
+  // 方向 2：给出本次排布将要使用的参数。
+  const facts = readEdaFacts(optimized.optimized.result, context.registry);
+  const eda = decideEdaConfiguration(facts, { mode: spec.edaMode });
 
-/** 轮询等待任务结束；EDA 摆位没有进度回调，只能按状态推进。 */
-async function waitForJob(jobId: string, timeoutMs: number) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const job = getBlueprintJob(jobId);
-    if (job === null) return null;
-    if (job.status === "done" || job.status === "failed") return job;
-    await new Promise((resolveTurn) => setTimeout(resolveTurn, 500));
-  }
-  return null;
-}
-
-/**
- * 异步入队：立刻返回任务 ID，界面轮询进度。
- *
- * 同步版本会让浏览器等待几十秒到几分钟，期间连对话都发不出去；
- * 自动出图必须走这条路径。
- */
-async function handleEnqueueBlueprint(request: IncomingMessage, response: ServerResponse): Promise<void> {
-  const body = await readJson(request);
-  const context = resolveContext(normalizeProgressProfile(body.profile));
-  const planRequest = readPlanRequest(body.request);
-  if (planRequest.targets.length === 0) {
-    throw new PlannerInputError("没有规划目标，无法生成蓝图。");
+  // 方向 3：排布任务入队（可选）。同签名任务会被复用。
+  let blueprintJobId: string | null = null;
+  if (body.withBlueprint === true && optimized.edaCompatible) {
+    const planRequest: PlanRequest = {
+      targets: spec.targets,
+      supplies: spec.supplies.map((supply) => ({
+        itemId: supply.itemId,
+        perMinute: supply.perMinute,
+        ...(supply.isInfinite ? { isInfinite: true } : {}),
+      })),
+      recipeChoices: optimized.optimized.choices,
+    };
+    const blueprintRequest = {
+      planRequest,
+      profile: context.profile,
+      edaMode: spec.edaMode,
+    };
+    const existing = findActiveJobBySignature(jobSignature(blueprintRequest));
+    blueprintJobId = (existing ?? enqueueBlueprint(blueprintRequest)).id;
   }
 
-  const blueprintRequest = {
-    planRequest,
-    profile: context.profile,
-    attempts: typeof body.attempts === "number" ? body.attempts : 20,
+  // 方向 4：解释。模型可用时改写，否则用模板。
+  const nameOf = (itemId: string): string => {
+    const item = context.lookup.itemById.get(itemId);
+    return item === undefined ? itemId : resolveRegistryDisplayName(item, "zh-CN");
   };
+  const explanation = await explainPlan({
+    facts: {
+      spec,
+      baseline: optimized.baseline.metrics,
+      optimized: optimized.optimized.metrics,
+      delta: optimized.delta,
+      changes: optimized.changes,
+      feasible: optimized.optimized.feasible,
+      issues,
+      eda,
+      blueprint: null,
+    },
+    provider,
+    nameOf,
+  });
 
-  // 同一份规划已在排队或计算中时直接复用，避免用户反复点或前端重复触发。
-  const signature = jobSignature(blueprintRequest);
-  const existing = findActiveJobBySignature(signature);
-  const job = existing ?? enqueueBlueprint(blueprintRequest);
+  // 方向 5：给出拆解建议（只提案，不在本次请求里生成子蓝图）。
+  const decomposition = proposeDecomposition(
+    optimized.optimized.result,
+    context.registry,
+    context.solver.index,
+  );
 
-  sendJson(response, 202, {
-    jobId: job.id,
-    status: job.status,
-    reused: existing !== null,
+  sendJson(response, 200, {
+    spec,
+    warnings,
+    explanation,
+    decomposition,
+    /** 目标的中文展示名，界面不用再自己查表。 */
+    resolvedTargets: spec.targets.map((target) => ({
+      itemId: target.itemId,
+      name: nameOf(target.itemId),
+      perMinute: target.perMinute,
+    })),
+    optimize: {
+      preset: optimized.preset,
+      baseline: optimized.baseline.metrics,
+      optimized: optimized.optimized.metrics,
+      delta: optimized.delta,
+      feasible: optimized.optimized.feasible,
+      changes: optimized.changes,
+      evaluations: optimized.evaluations,
+      elapsedMs: Math.round(optimized.elapsedMs),
+      consideredItems: optimized.consideredItems,
+      improved: optimized.improved,
+      edaCompatible: optimized.edaCompatible,
+      // 优化后的配方选择可以直接回填上游规划器。
+      recipeChoices: optimized.optimized.choices,
+    },
+    issues,
+    eda: {
+      facts: eda.facts,
+      plannerOptions: eda.plannerOptions,
+      batchOptions: eda.batchOptions,
+      rationale: eda.rationale,
+    },
+    blueprintJobId,
   });
 }
 
@@ -325,11 +370,13 @@ function handleBlueprintJob(jobId: string, response: ServerResponse): void {
     ok: result?.ok ?? false,
     message: result?.message ?? job.error ?? (job.status === "pending" ? "排队中…" : "计算中…"),
     artifactPath: result?.artifactPath ?? null,
-    // 界面用这个 URL 把蓝图喂给上游 embed 查看器。
     blueprintUrl: result?.artifactPath ? blueprintFileUrl(resolve(result.artifactPath, "blueprint.json")) : null,
     attempts: result?.attempts ?? 0,
     successes: result?.successes ?? 0,
     elapsedMs: result ? Math.round(result.elapsedMs) : 0,
+    seedReused: result?.seedReused ?? false,
+    retryReason: result?.retryReason ?? null,
+    rationale: result?.decision?.rationale ?? [],
     blueprintSummary: result?.blueprint === null || result?.blueprint === undefined
       ? null
       : {
@@ -340,7 +387,68 @@ function handleBlueprintJob(jobId: string, response: ServerResponse): void {
   });
 }
 
-/** 把 EDA 产物目录暴露为只读静态资源，供 embed 查看器跨源读取。 */
+// ── 输入解析 ──
+
+function readProvider(value: unknown): ProviderConfig | null {
+  if (value === null || typeof value !== "object") return null;
+  const input = value as Record<string, unknown>;
+  const baseUrl = typeof input.baseUrl === "string" ? input.baseUrl.trim() : "";
+  const apiKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
+  const model = typeof input.model === "string" ? input.model.trim() : "";
+  if (baseUrl.length === 0 || apiKey.length === 0 || model.length === 0) return null;
+  return { baseUrl, apiKey, model };
+}
+
+function readTargets(value: unknown): GoalSpec["targets"] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (entry === null || typeof entry !== "object") return [];
+    const row = entry as Record<string, unknown>;
+    const itemId = typeof row.itemId === "string" ? row.itemId : "";
+    const perMinute = Number(row.perMinute);
+    if (itemId.length === 0 || !Number.isFinite(perMinute) || perMinute <= 0) return [];
+    return [{ itemId, perMinute }];
+  });
+}
+
+function readSupplies(value: unknown): GoalSpec["supplies"] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (entry === null || typeof entry !== "object") return [];
+    const row = entry as Record<string, unknown>;
+    const itemId = typeof row.itemId === "string" ? row.itemId : "";
+    const perMinute = Number(row.perMinute);
+    if (itemId.length === 0 || !Number.isFinite(perMinute) || perMinute < 0) return [];
+    return [{ itemId, perMinute, isInfinite: row.isInfinite === true }];
+  });
+}
+
+function readObjective(value: unknown): ObjectivePresetId | undefined {
+  return typeof value === "string" && value in OBJECTIVE_PRESETS
+    ? (value as ObjectivePresetId)
+    : undefined;
+}
+
+function readEdaMode(value: unknown): EdaMode | undefined {
+  return value === "quick" || value === "balanced" || value === "compact" ? value : undefined;
+}
+
+function readConstraints(value: unknown): GoalSpec["constraints"] {
+  if (value === null || typeof value !== "object") return {};
+  const input = value as Record<string, unknown>;
+  const positive = (key: string): number | undefined => {
+    const parsed = Number(input[key]);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  };
+  return {
+    ...(positive("maxPowerKw") === undefined ? {} : { maxPowerKw: positive("maxPowerKw")! }),
+    ...(positive("maxDeviceCount") === undefined ? {} : { maxDeviceCount: positive("maxDeviceCount")! }),
+    ...(positive("maxFootprint") === undefined ? {} : { maxFootprint: positive("maxFootprint")! }),
+  };
+}
+
+// ── 静态资源 ──
+
 async function serveArtifact(pathname: string, response: ServerResponse): Promise<void> {
   const relative = decodeURIComponent(pathname.slice("/artifacts/".length));
   const root = resolve(".temp/eda/success");
@@ -354,7 +462,6 @@ async function serveArtifact(pathname: string, response: ServerResponse): Promis
     const content = await readFile(target);
     response.writeHead(200, {
       "content-type": "application/json; charset=utf-8",
-      // 上游 embed 页与本站不同源，必须显式允许读取。
       "access-control-allow-origin": "*",
     });
     response.end(content);
@@ -364,88 +471,9 @@ async function serveArtifact(pathname: string, response: ServerResponse): Promis
   }
 }
 
-/**
- * 对话接口。
- *
- * 密钥只在请求里传递，不写入磁盘、不打印日志。
- * 对话历史由前端维护并回传，服务端保持无状态，便于多人各自使用自己的 Key。
- */async function handleChat(request: IncomingMessage, response: ServerResponse): Promise<void> {
-  const body = await readJson(request);
-  const context = resolveContext(normalizeProgressProfile(body.profile));
-
-  const provider: ProviderConfig = {
-    baseUrl: requireString(body.baseUrl, "AI 服务地址"),
-    apiKey: requireString(body.apiKey, "API Key"),
-    model: requireString(body.model, "模型名称"),
-  };
-
-  const question = requireString(body.question, "问题");
-  const history = Array.isArray(body.history) ? (body.history as ChatMessage[]) : [];
-  const draft = readDraft(body.draft);
-
-  const result = await runAgentTurn(
-    { provider, context: context.solver, profile: context.profile },
-    { question, history: trimHistory(history), draft },
-  );
-
-  sendJson(response, 200, {
-    answer: result.answer,
-    draft: result.draft,
-    events: result.uiEvents,
-    toolCalls: result.toolCalls,
-    transcript: result.transcript,
-  });
-}
-
-function readPlanRequest(value: unknown): PlanRequest {
-  if (value === null || typeof value !== "object") {
-    throw new PlannerInputError("规划请求必须是对象。");
-  }
-  const input = value as Record<string, unknown>;
-  const targets = Array.isArray(input.targets)
-    ? input.targets.flatMap((entry) => {
-        if (entry === null || typeof entry !== "object") return [];
-        const target = entry as Record<string, unknown>;
-        if (typeof target.itemId !== "string" || typeof target.perMinute !== "number") return [];
-        return [{ itemId: target.itemId, perMinute: target.perMinute }];
-      })
-    : [];
-  const supplies = Array.isArray(input.supplies)
-    ? input.supplies.flatMap((entry) => {
-        if (entry === null || typeof entry !== "object") return [];
-        const supply = entry as Record<string, unknown>;
-        if (typeof supply.itemId !== "string" || typeof supply.perMinute !== "number") return [];
-        return [{
-          itemId: supply.itemId,
-          perMinute: supply.perMinute,
-          ...(supply.isInfinite === true ? { isInfinite: true } : {}),
-        }];
-      })
-    : [];
-  const recipeChoices = input.recipeChoices !== null && typeof input.recipeChoices === "object"
-    ? Object.fromEntries(
-        Object.entries(input.recipeChoices as Record<string, unknown>)
-          .filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-      )
-    : {};
-  return { targets, supplies, recipeChoices };
-}
-
-function readDraft(value: unknown): PlanningDraft {
-  if (value === null || typeof value !== "object") return createEmptyDraft();
-  const input = value as Record<string, unknown>;
-  const draft = createEmptyDraft();
-  const parsed = readPlanRequest(input);
-  draft.targets = parsed.targets.map((target) => ({ ...target }));
-  draft.supplies = parsed.supplies?.map((supply) => ({ ...supply })) ?? [];
-  draft.recipeChoices = { ...(parsed.recipeChoices ?? {}) };
-  return draft;
-}
-
 async function serveStatic(pathname: string, response: ServerResponse): Promise<void> {
   const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
   const target = resolve(join(WEB_DIR, normalize(relative)));
-  // 防目录穿越：解析后必须仍在 web 目录内。
   if (!target.startsWith(WEB_DIR)) {
     response.writeHead(403);
     response.end("Forbidden");
@@ -455,7 +483,6 @@ async function serveStatic(pathname: string, response: ServerResponse): Promise<
     const content = await readFile(target);
     response.writeHead(200, {
       "content-type": contentType(target),
-      // 开发期前端改动频繁，禁止缓存以免加载到旧脚本。
       "cache-control": "no-cache, no-store, must-revalidate",
     });
     response.end(content);
@@ -477,12 +504,11 @@ function contentType(path: string): string {
 }
 
 function sendJson(response: ServerResponse, status: number, payload: unknown): void {
-  const body = JSON.stringify(payload);
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
   });
-  response.end(body);
+  response.end(JSON.stringify(payload));
 }
 
 async function readJson(request: IncomingMessage): Promise<Record<string, unknown>> {
@@ -491,7 +517,6 @@ async function readJson(request: IncomingMessage): Promise<Record<string, unknow
   for await (const chunk of request) {
     const buffer = chunk as Buffer;
     size += buffer.length;
-    // 对话历史可能较长，给到 2MB 上限。
     if (size > 2 * 1024 * 1024) throw new PlannerInputError("请求体过大。");
     chunks.push(buffer);
   }
@@ -506,11 +531,89 @@ async function readJson(request: IncomingMessage): Promise<Record<string, unknow
   }
 }
 
-function requireString(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new PlannerInputError(`缺少${label}。`);
+/**
+ * 蓝图查看器地址。
+ *
+ * 上游 embed 只允许「HTTPS」或「双向 loopback HTTP」两种蓝图地址
+ * （见 src/app/embed/blueprint-source.ts 的 resolveEmbedFileUrl）。
+ */
+/**
+ * 拆解再组合（方向 5）。
+ *
+ * 先按整线优化求出一条完整方案，再找出可独立的大子树，
+ * 每个子树作为独立目标重新优化并排布。返回每个部分的任务 ID，
+ * 由界面分别预览，玩家再按需把它们摆到同一基地。
+ */
+async function handleDecompose(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  const body = await readJson(request);
+  const context = resolveContext(normalizeProgressProfile(body.profile));
+
+  const explicitTargets = readTargets(body.targets);
+  if (explicitTargets.length === 0) throw new PlannerInputError("拆解需要明确的目标物品。");
+  const objective = readObjective(body.objective) ?? "balanced";
+  const edaMode = readEdaMode(body.edaMode) ?? "balanced";
+
+  const full = optimizeRoutes(context.registry, context.solver.index, {
+    targets: explicitTargets,
+    supplies: readSupplies(body.supplies),
+    preset: objective,
+    requireEdaCompatible: true,
+  });
+  if (!full.edaCompatible) {
+    sendJson(response, 200, {
+      note: "当前方案包含 EDA 不支持导出的环境转化路线，无法拆解出图。",
+      parts: [],
+    });
+    return;
   }
-  return value.trim();
+  const proposal = proposeDecomposition(full.optimized.result, context.registry, context.solver.index);
+  if (proposal.candidates.length === 0) {
+    sendJson(response, 200, { note: proposal.note, parts: [] });
+    return;
+  }
+
+  const parts = proposal.candidates.map((candidate) => {
+    // 子产线同样先优化路线，再交给排布队列。
+    const sub = optimizeRoutes(context.registry, context.solver.index, {
+      targets: [{ itemId: candidate.itemId, perMinute: candidate.perMinute }],
+      preset: objective,
+      requireEdaCompatible: true,
+    });
+    const blueprintRequest = {
+      planRequest: {
+        targets: [{ itemId: candidate.itemId, perMinute: candidate.perMinute }],
+        recipeChoices: sub.optimized.choices,
+      },
+      profile: context.profile,
+      edaMode,
+    };
+    const existing = findActiveJobBySignature(jobSignature(blueprintRequest));
+    const job = existing ?? enqueueBlueprint(blueprintRequest);
+    return {
+      itemId: candidate.itemId,
+      itemName: candidate.itemName,
+      perMinute: candidate.perMinute,
+      share: candidate.share,
+      estimatedSaving: candidate.estimatedSaving,
+      jobId: job.id,
+    };
+  });
+
+  sendJson(response, 202, {
+    note: proposal.note,
+    totalArea: proposal.totalArea,
+    parts,
+  });
 }
 
-export { ProviderError };
+function resolveViewerBase(): string {
+  const fromEnv = process.env.PLANNER_VIEWER_BASE?.trim();
+  if (fromEnv !== undefined && fromEnv.length > 0) return fromEnv;
+  return LOCAL_PLANNER_VIEWER ?? "https://endfield.amiyabot.com/";
+}
+
+let LOCAL_PLANNER_VIEWER: string | null = null;
+
+export function setLocalPlannerViewer(base: string | null): void {
+  LOCAL_PLANNER_VIEWER = base;
+}
